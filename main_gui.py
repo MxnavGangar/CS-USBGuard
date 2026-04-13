@@ -17,6 +17,8 @@ from decoy_shield     import DecoyShield, DecoyEvent, AttackerProfile, DECOY_FIL
 from behavior_engine  import analyze_behavior, BehaviorReport
 from logger           import Logger
 from report_generator import generate_report, REPORTLAB_OK
+from quarantine_manager import (quarantine_file, load_index, QuarantineResult,
+                                 ZIP_PASSWORD, VAULT_SUBDIR)
 
 # ── System tray (optional) ─────────────────────────────────────────────────────
 try:
@@ -228,10 +230,12 @@ class App(ctk.CTk):
 
         self._tabs.add("Scan Results")
         self._tabs.add("Threat Reasoning")
+        self._tabs.add("Quarantine Vault")
         self._tabs.add("Live Log")
 
         self._build_tab_scan(self._tabs.tab("Scan Results"))
         self._build_tab_reasoning(self._tabs.tab("Threat Reasoning"))
+        self._build_tab_quarantine(self._tabs.tab("Quarantine Vault"))
         self._build_tab_log(self._tabs.tab("Live Log"))
 
     def _build_tab_scan(self, tab):
@@ -282,6 +286,132 @@ class App(ctk.CTk):
         ctk.CTkLabel(self._reason_scroll,
                      text="Reasoning will appear here after a scan.",
                      font=ctk.CTkFont("Courier", 11), text_color=C_DIM).pack(pady=20)
+
+    def _build_tab_quarantine(self, tab):
+        """Quarantine Vault viewer — shows every isolated file with metadata."""
+        # Top bar
+        top = ctk.CTkFrame(tab, fg_color=C_SURF2, corner_radius=6)
+        top.pack(fill="x", padx=10, pady=(10, 4))
+
+        ctk.CTkLabel(top, text="Quarantine Vault  —  Isolated Threat Files",
+                     font=ctk.CTkFont("Courier", 11, "bold"),
+                     text_color=C_YELLOW).pack(side="left", padx=12, pady=8)
+
+        ctk.CTkButton(top, text="↻  Refresh",
+                      font=ctk.CTkFont("Courier", 10),
+                      fg_color=C_SURF2, hover_color=C_BORDER,
+                      text_color=C_TEAL, width=80, height=26,
+                      command=self._refresh_quarantine_tab).pack(side="right", padx=8)
+
+        # Info strip
+        info = ctk.CTkFrame(tab, fg_color="transparent")
+        info.pack(fill="x", padx=14, pady=(0, 2))
+        self._lbl_vault_info = ctk.CTkLabel(
+            info,
+            text="Files are encrypted in password-locked ZIPs. "
+                 "Execute permissions stripped. Cannot run from vault.",
+            font=ctk.CTkFont("Courier", 9),
+            text_color=C_DIM, anchor="w")
+        self._lbl_vault_info.pack(side="left")
+
+        # Column headers
+        hdr = ctk.CTkFrame(tab, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(2, 1))
+        for txt, w in [("Timestamp", 148), ("Filename", 220),
+                       ("Method", 110), ("Score", 50),
+                       ("SHA-256 (first 20)", 0)]:
+            ctk.CTkLabel(hdr, text=txt,
+                         font=ctk.CTkFont("Courier", 10, "bold"),
+                         text_color=C_DIM, width=w, anchor="w").pack(side="left", padx=2)
+
+        ctk.CTkFrame(tab, fg_color=C_BORDER, height=1).pack(fill="x", padx=10)
+
+        self._quarantine_scroll = ctk.CTkScrollableFrame(
+            tab, fg_color=C_SURF2, corner_radius=6)
+        self._quarantine_scroll.pack(fill="both", expand=True, padx=10, pady=(4, 4))
+
+        # Password note at bottom
+        pwd_bar = ctk.CTkFrame(tab, fg_color=C_SURF2, corner_radius=6, height=28)
+        pwd_bar.pack(fill="x", padx=10, pady=(0, 8))
+        pwd_bar.pack_propagate(False)
+        ctk.CTkLabel(pwd_bar,
+                     text=f"  ZIP vault password (for analyst extraction):  {ZIP_PASSWORD.decode()}",
+                     font=ctk.CTkFont("Courier", 9),
+                     text_color=C_DIM).pack(side="left", pady=4)
+
+        self._refresh_quarantine_tab()
+
+    def _refresh_quarantine_tab(self):
+        """Reload quarantine index and redraw the vault list."""
+        for w in self._quarantine_scroll.winfo_children():
+            w.destroy()
+        try:
+            entries = load_index(QUARANTINE_DIR)
+        except Exception:
+            entries = []
+
+        if not entries:
+            ctk.CTkLabel(self._quarantine_scroll,
+                         text="Quarantine vault is empty.  "
+                              "Scan a USB and click Quarantine Threats to isolate files.",
+                         font=ctk.CTkFont("Courier", 11),
+                         text_color=C_DIM).pack(pady=20)
+            return
+
+        # Header count
+        ctk.CTkLabel(self._quarantine_scroll,
+                     text=f"{len(entries)} file(s) isolated in vault:",
+                     font=ctk.CTkFont("Courier", 10, "bold"),
+                     text_color=C_YELLOW).pack(anchor="w", padx=4, pady=(8, 4))
+
+        method_colors = {
+            "encrypted_zip":  C_GREEN,
+            "plain_zip":      C_YELLOW,
+            "header_nulled":  C_YELLOW,
+            "failed":         C_RED,
+        }
+        method_labels = {
+            "encrypted_zip": "AES-ZIP",
+            "plain_zip":     "ZIP",
+            "header_nulled": "Nulled",
+            "failed":        "Failed",
+        }
+
+        for e in reversed(entries):   # newest first
+            row = ctk.CTkFrame(self._quarantine_scroll,
+                               fg_color=C_SURF, corner_radius=4)
+            row.pack(fill="x", pady=2, padx=2)
+
+            method    = e.get("method", "—")
+            m_color   = method_colors.get(method, C_DIM)
+            m_label   = method_labels.get(method, method)
+            sha_short = e.get("sha256","")[:20] + "..." if e.get("sha256") else "—"
+
+            ctk.CTkLabel(row, text=e.get("timestamp","")[:19],
+                         font=ctk.CTkFont("Courier", 10),
+                         text_color=C_DIM, width=148, anchor="w"
+                         ).pack(side="left", padx=(8,2), pady=5)
+
+            ctk.CTkLabel(row, text=e.get("filename","")[:30],
+                         font=ctk.CTkFont("Courier", 10),
+                         text_color=C_TEXT, width=220, anchor="w"
+                         ).pack(side="left", padx=2)
+
+            ctk.CTkLabel(row, text=m_label,
+                         font=ctk.CTkFont("Courier", 10, "bold"),
+                         text_color=m_color, width=110, anchor="w"
+                         ).pack(side="left", padx=2)
+
+            score_col = C_RED if e.get("risk_score",0) >= 8 else C_YELLOW
+            ctk.CTkLabel(row, text=str(e.get("risk_score","—")),
+                         font=ctk.CTkFont("Courier", 10),
+                         text_color=score_col, width=50, anchor="w"
+                         ).pack(side="left", padx=2)
+
+            ctk.CTkLabel(row, text=sha_short,
+                         font=ctk.CTkFont("Courier", 9),
+                         text_color=C_DIM, anchor="w"
+                         ).pack(side="left", padx=(2,8))
 
     def _build_tab_log(self, tab):
         self._log_box = ctk.CTkTextbox(
@@ -371,23 +501,45 @@ class App(ctk.CTk):
         if not self._last_report or not self._last_report.suspicious_files:
             self._log("No suspicious files to quarantine. Run a scan first.", C_DIM)
             return
-        count = 0
-        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-        for fi in self._last_report.suspicious_files:
-            if os.path.exists(fi.path):
-                dest = os.path.join(QUARANTINE_DIR, f"{ts}__{fi.filename}")
-                try:
-                    shutil.move(fi.path, dest)
-                    self._logger.log_quarantine(fi.path, dest)
-                    self._log(f"Quarantined: {fi.filename}", C_YELLOW)
-                    count += 1
-                except (PermissionError, FileNotFoundError):
-                    self._log(f"Cannot quarantine (permission denied): {fi.filename}", C_RED)
-        if count:
-            self._log(f"{count} file(s) moved to quarantine/", C_GREEN)
-            messagebox.showinfo("Quarantine Complete", f"{count} file(s) moved to:\n{QUARANTINE_DIR}")
-        else:
-            self._log("No files quarantined (may already be removed).", C_DIM)
+
+        # Run secure quarantine in background thread so UI stays live
+        def _do():
+            results = []
+            for fi in self._last_report.suspicious_files:
+                if not os.path.exists(fi.path):
+                    self._log(f"  Skipped (not found): {fi.filename}", C_DIM)
+                    continue
+
+                self._log(f"  Isolating: {fi.filename} ...", C_YELLOW)
+                result = quarantine_file(
+                    src_path=fi.path,
+                    quarantine_dir=QUARANTINE_DIR,
+                    flags=fi.flags,
+                    risk_score=fi.raw_score,
+                )
+                results.append(result)
+
+                if result.success:
+                    method_label = {
+                        "encrypted_zip": "AES-encrypted ZIP",
+                        "plain_zip":     "ZIP archive",
+                        "header_nulled": "header-nulled binary",
+                    }.get(result.method, result.method)
+                    self._log(
+                        f"  ✓ Isolated [{method_label}]: {fi.filename}",
+                        C_GREEN)
+                    self._logger.log_quarantine(fi.path, result.vault_path)
+                else:
+                    self._log(
+                        f"  ✗ Failed: {fi.filename} — {result.reason}",
+                        C_RED)
+
+            ok    = [r for r in results if r.success]
+            fail  = [r for r in results if not r.success]
+            self._q.put(('quarantine_done', ok, fail))
+
+        threading.Thread(target=_do, daemon=True).start()
+        self._log("Secure quarantine started — isolating files...", C_YELLOW)
 
     def _export_pdf(self):
         if not REPORTLAB_OK:
@@ -565,6 +717,33 @@ class App(ctk.CTk):
         elif cmd == 'alert_decoy':
             _, event, profile, behavior = item
             self.after(0, lambda: self._popup_decoy(event, profile, behavior))
+        elif cmd == 'quarantine_done':
+            _, ok, fail = item
+            if ok:
+                methods = set(r.method for r in ok)
+                method_str = " + ".join(methods)
+                self._log(
+                    f"{len(ok)} file(s) securely isolated "
+                    f"({method_str}). Vault: {QUARANTINE_DIR}/vault/",
+                    C_GREEN)
+                messagebox.showinfo(
+                    "Quarantine Complete",
+                    f"{len(ok)} file(s) securely isolated in vault:\n"
+                    f"{QUARANTINE_DIR}\n\n"
+                    f"Isolation method: {method_str}\n"
+                    f"• Execute permissions stripped\n"
+                    f"• Archived in password-protected ZIP\n"
+                    f"• Original overwritten and removed from USB\n"
+                    f"• SHA-256 hashes recorded in metadata\n\n"
+                    f"See the Quarantine Vault tab for details.")
+                # Refresh vault tab
+                self._tabs.set("Quarantine Vault")
+                self._refresh_quarantine_tab()
+            if fail:
+                self._log(
+                    f"{len(fail)} file(s) could not be quarantined.",
+                    C_RED)
+
         elif cmd == 'pdf_ready':
             _, path = item
             self._log(f"PDF report saved: {path}", C_TEAL)
